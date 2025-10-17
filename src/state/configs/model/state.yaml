@@ -20,6 +20,8 @@ kwargs:
   use_batch_token: False
   nb_decoder: False
   mask_attn: False
+  discretize: false
+  num_expression_buckets: 16
 
   # --- Dose handling ---
   dosage: False
