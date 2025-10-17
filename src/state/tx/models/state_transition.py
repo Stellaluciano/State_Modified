@@ -1,5 +1,7 @@
+import ast
 import logging
-from typing import Dict, Optional
+import math
+import numbers
 
 import anndata as ad
 import numpy as np
@@ -8,7 +10,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from geomloss import SamplesLoss
-from typing import Tuple
+from typing import Dict, Optional, Tuple
 
 from .base import PerturbationModel
 from .decoders import FinetuneVCICountsDecoder
@@ -20,9 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 class CombinedLoss(nn.Module):
-    """
-    Combined Sinkhorn + Energy loss
-    """
+    """Combined Sinkhorn + Energy loss."""
 
     def __init__(self, sinkhorn_weight=0.001, energy_weight=1.0, blur=0.05):
         super().__init__()
@@ -98,6 +98,28 @@ class ConfidenceToken(nn.Module):
 
         return main_output, confidence_pred
 
+class HillGate(nn.Module):
+    """
+    Monotone, saturating gate w(d) for dose d that multiplies the residual.
+    For each hidden unit h:
+        w_h(d) = softplus(Emax_h) * (d/EC50_h)^{n_h} / (1 + (d/EC50_h)^{n_h})
+    The forward expects log10-dose with shape [B,S,1] (standardized is fine).
+    """
+    def __init__(self, hidden_dim: int):
+        super().__init__()
+        self.log_ec50 = nn.Parameter(torch.zeros(hidden_dim))   # EC50 = exp(log_ec50) > 0
+        self.emax     = nn.Parameter(torch.ones(hidden_dim))     # softplus(emax) > 0
+        self.hill     = nn.Parameter(torch.ones(hidden_dim))     # softplus(hill) > 0
+
+    def forward(self, log10_d: torch.Tensor) -> torch.Tensor:
+        # Convert log10-dose to linear space and broadcast to hidden dim
+        d = (10.0 ** log10_d).clamp_min(1e-12)                  # [B,S,1]
+        n    = F.softplus(self.hill).view(1, 1, -1)             # [1,1,H]
+        emax = F.softplus(self.emax).view(1, 1, -1)             # [1,1,H]
+        ec50 = self.log_ec50.exp().view(1, 1, -1)               # [1,1,H]
+        ratio_pow = (d / ec50).pow(n)                           # [B,S,H]
+        w = emax * ratio_pow / (1.0 + ratio_pow + 1e-12)        # [B,S,H], in (0, emax]
+        return w
 
 class StateTransitionPerturbationModel(PerturbationModel):
     """
@@ -107,6 +129,35 @@ class StateTransitionPerturbationModel(PerturbationModel):
       3) Enables cells to attend to one another, learning a set-to-set function rather than
       a sample-to-sample single-cell map.
     """
+
+    @staticmethod
+    def _ensure_positive_int(value, name: str) -> int:
+        if isinstance(value, numbers.Integral):
+            value_int = int(value)
+        elif isinstance(value, str):
+            stripped = value.strip()
+            if stripped == "":
+                raise ValueError(f"{name} must be a positive integer; got empty string. "
+                                 f"Did you forget to set '${name.upper()}' when overriding via the CLI?")
+            try:
+                value_int = int(stripped)
+            except ValueError as exc:
+                raise ValueError(f"{name} must be a positive integer; got {value!r}.") from exc
+        else:
+            try:
+                value_int = int(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{name} must be a positive integer; got {value!r}.") from exc
+
+        if value_int <= 0:
+            raise ValueError(f"{name} must be a positive integer; got {value_int}.")
+        return value_int
+
+    @classmethod
+    def _ensure_optional_positive_int(cls, value, name: str):
+        if value is None:
+            return None
+        return cls._ensure_positive_int(value, name)
 
     def __init__(
         self,
@@ -135,6 +186,12 @@ class StateTransitionPerturbationModel(PerturbationModel):
             loss: choice of distributional metric ("sinkhorn", "energy", etc.).
             **kwargs: anything else to pass up to PerturbationModel or not used.
         """
+        input_dim = self._ensure_positive_int(input_dim, "input_dim")
+        hidden_dim = self._ensure_positive_int(hidden_dim, "hidden_dim")
+        output_dim = self._ensure_positive_int(output_dim, "output_dim")
+        pert_dim = self._ensure_positive_int(pert_dim, "pert_dim")
+        batch_dim = self._ensure_optional_positive_int(batch_dim, "batch_dim")
+
         # Call the parent PerturbationModel constructor
         super().__init__(
             input_dim=input_dim,
@@ -165,6 +222,30 @@ class StateTransitionPerturbationModel(PerturbationModel):
         self.distributional_loss = distributional_loss
         self.gene_dim = gene_dim
 
+        self.discretize = bool(kwargs.get("discretize", False))
+        self.num_expression_buckets = int(kwargs.get("num_expression_buckets", 1))
+        if self.discretize:
+            if output_space != "gene":
+                raise ValueError("discretize=True requires output_space='gene'.")
+            if self.gene_dim is None:
+                raise ValueError("discretize=True requires gene_dim to be provided.")
+            if self.num_expression_buckets < 2:
+                raise ValueError("num_expression_buckets must be at least 2 when discretize is True.")
+
+        self._prediction_dim = self.gene_dim if self.discretize else self.output_dim
+        self._project_out_dim = (
+            self._prediction_dim * self.num_expression_buckets if self.discretize else self._prediction_dim
+        )
+
+        try:
+            self.hparams["discretize"] = self.discretize  # type: ignore[index]
+            self.hparams["num_expression_buckets"] = self.num_expression_buckets  # type: ignore[index]
+        except Exception:
+            pass
+
+        self.mmd_num_chunks = max(int(kwargs.get("mmd_num_chunks", 1)), 1)
+        self.randomize_mmd_chunks = bool(kwargs.get("randomize_mmd_chunks", False))
+
         # Build the distributional loss from geomloss
         blur = kwargs.get("blur", 0.05)
         loss_name = kwargs.get("loss", "energy")
@@ -173,7 +254,7 @@ class StateTransitionPerturbationModel(PerturbationModel):
         elif loss_name == "mse":
             self.loss_fn = nn.MSELoss()
         elif loss_name == "se":
-            sinkhorn_weight = kwargs.get("sinkhorn_weight", 0.01)  # 1/100 = 0.01
+            sinkhorn_weight = kwargs.get("sinkhorn_weight", 0.01)
             energy_weight = kwargs.get("energy_weight", 1.0)
             self.loss_fn = CombinedLoss(sinkhorn_weight=sinkhorn_weight, energy_weight=energy_weight, blur=blur)
         elif loss_name == "sinkhorn":
@@ -186,6 +267,14 @@ class StateTransitionPerturbationModel(PerturbationModel):
         # Build the underlying neural OT network
         self._build_networks(lora_cfg=kwargs.get("lora", None))
 
+        if self.discretize:
+            bucket_shape = (self._prediction_dim, self.num_expression_buckets)
+            self.register_buffer("bucket_sum", torch.zeros(bucket_shape, dtype=torch.float32))
+            self.register_buffer("bucket_count", torch.zeros(bucket_shape, dtype=torch.float32))
+        else:
+            self.bucket_sum = None  # type: ignore[assignment]
+            self.bucket_count = None  # type: ignore[assignment]
+
         # Add an optional encoder that introduces a batch variable
         self.batch_encoder = None
         self.batch_dim = None
@@ -196,6 +285,44 @@ class StateTransitionPerturbationModel(PerturbationModel):
                 embedding_dim=hidden_dim,
             )
             self.batch_dim = batch_dim
+
+        # Optional batch predictor ablation: learns a single batch token added to every position,
+        # and adds an auxiliary per-token batch classification head + CE loss.
+        self.batch_predictor = bool(kwargs.get("batch_predictor", False))
+        # If batch_encoder is enabled, disable batch_predictor per request
+        if self.batch_encoder is not None and self.batch_predictor:
+            logger.warning(
+                "Both model.kwargs.batch_encoder and model.kwargs.batch_predictor are True. "
+                "Disabling batch_predictor and proceeding with batch_encoder."
+            )
+            self.batch_predictor = False
+            try:
+                # Keep hparams in sync if available
+                self.hparams["batch_predictor"] = False  # type: ignore[index]
+            except Exception:
+                pass
+
+        self.batch_predictor_weight = float(kwargs.get("batch_predictor_weight", 0.1))
+        self.batch_predictor_num_classes: Optional[int] = batch_dim if self.batch_predictor else None
+        if self.batch_predictor:
+            if self.batch_predictor_num_classes is None:
+                raise ValueError("batch_predictor=True requires a valid `batch_dim` (number of batch classes).")
+            # A single learnable batch token that is added to each position
+            self.batch_token = nn.Parameter(torch.randn(1, 1, self.hidden_dim))
+            # Simple per-token classifier from transformer hidden to batch classes
+            self.batch_classifier = build_mlp(
+                in_dim=self.hidden_dim,
+                out_dim=self.batch_predictor_num_classes,
+                hidden_dim=self.hidden_dim,
+                n_layers=4,
+                dropout=self.dropout,
+                activation=self.activation_class,
+            )
+        else:
+            self.batch_token = None
+            self.batch_classifier = None
+        # Internal cache for last token features (B, S, H) from transformer for aux loss
+        self._token_features: Optional[torch.Tensor] = None
 
         # if the model is outputting to counts space, apply relu
         # otherwise its in embedding space and we don't want to
@@ -250,6 +377,36 @@ class StateTransitionPerturbationModel(PerturbationModel):
         if kwargs.get("confidence_token", False):
             self.confidence_token = ConfidenceToken(hidden_dim=self.hidden_dim, dropout=self.dropout)
             self.confidence_loss_fn = nn.MSELoss()
+            self.confidence_target_scale = float(kwargs.get("confidence_target_scale", 10.0))
+            self.confidence_weight = float(kwargs.get("confidence_weight", 0.01))
+        else:
+            self.confidence_target_scale = None
+            self.confidence_weight = 0.0
+
+        self.use_dosage_encoder = bool(kwargs.get("dosage", False))
+        self.dosage_encoder = nn.Linear(1, self.hidden_dim) if self.use_dosage_encoder else None
+        self._warned_missing_dosage = False
+        # Feature flag: pharmacologically-informed dose handling
+        self.use_hill_prior = bool(kwargs.get("hill_prior", False))
+        if self.use_hill_prior:
+            # Running stats for standardized log10-dose
+            self.register_buffer("dose_mean", torch.tensor(0.0))
+            self.register_buffer("dose_std", torch.tensor(1.0))
+            self.dose_momentum = float(kwargs.get("dose_momentum", 0.01))
+            # Strength of FiLM modulation
+            self.dose_strength = nn.Parameter(torch.tensor(float(kwargs.get("dose_strength_init", 1.0))))
+            # FiLM network on standardized log10-dose
+            self.dose_film = nn.Sequential(
+                nn.Linear(1, 128),
+                nn.SiLU(),
+                nn.Linear(128, 2 * self.hidden_dim),
+            )
+            # Hill/Emax gate on residual
+            self.hill_gate = HillGate(self.hidden_dim)
+            # Small curvature penalty across doses of the same drug
+            self.dose_smooth_weight = float(kwargs.get("dose_smooth_weight", 0.01))
+        else:
+            self.dose_smooth_weight = 0.0
 
         # Backward-compat: accept legacy key `freeze_pert`
         self.freeze_pert_backbone = kwargs.get("freeze_pert_backbone", kwargs.get("freeze_pert", False))
@@ -274,32 +431,22 @@ class StateTransitionPerturbationModel(PerturbationModel):
 
         control_pert = kwargs.get("control_pert", "non-targeting")
         if kwargs.get("finetune_vci_decoder", False):  # TODO: This will go very soon
-            gene_names = []
+            # Prefer the gene names supplied by the data module (aligned to training output)
+            gene_names = self.gene_names
+            if gene_names is None:
+                raise ValueError(
+                    "finetune_vci_decoder=True but model.gene_names is None. "
+                    "Please provide gene_names via data module var_dims."
+                )
 
-            if output_space == "gene":
-                # hvg's but for which dataset?
-                if "DMSO_TF" in control_pert:
-                    gene_names = np.load(
-                        "/large_storage/ctc/userspace/aadduri/datasets/tahoe_19k_to_2k_names.npy", allow_pickle=True
-                    )
-                elif "non-targeting" in control_pert:
-                    temp = ad.read_h5ad("/large_storage/ctc/userspace/aadduri/datasets/hvg/replogle/jurkat.h5")
-                    # gene_names = temp.var.index.values
-            else:
-                assert output_space == "all"
-                if "DMSO_TF" in control_pert:
-                    gene_names = np.load(
-                        "/large_storage/ctc/userspace/aadduri/datasets/tahoe_19k_names.npy", allow_pickle=True
-                    )
-                elif "non-targeting" in control_pert:
-                    # temp = ad.read_h5ad('/scratch/ctc/ML/vci/paper_replogle/jurkat.h5')
-                    # gene_names = temp.var.index.values
-                    temp = ad.read_h5ad("/large_storage/ctc/userspace/aadduri/cross_dataset/replogle/jurkat.h5")
-                    gene_names = temp.var.index.values
-
+            n_genes = len(gene_names)
+            logger.info(
+                f"Initializing FinetuneVCICountsDecoder with {n_genes} genes (output_space={output_space}; "
+                + ("HVG subset" if output_space == "gene" else "all genes")
+                + ")"
+            )
             self.gene_decoder = FinetuneVCICountsDecoder(
                 genes=gene_names,
-                # latent_dim=self.output_dim + (self.batch_dim or 0),
             )
         print(self)
 
@@ -347,7 +494,7 @@ class StateTransitionPerturbationModel(PerturbationModel):
 
         self.project_out = build_mlp(
             in_dim=self.hidden_dim,
-            out_dim=self.output_dim,
+            out_dim=self._project_out_dim,
             hidden_dim=self.hidden_dim,
             n_layers=self.n_decoder_layers,
             dropout=self.dropout,
@@ -356,9 +503,9 @@ class StateTransitionPerturbationModel(PerturbationModel):
 
         if self.output_space == "all":
             self.final_down_then_up = nn.Sequential(
-                nn.Linear(self.output_dim, self.output_dim // 8),
+                nn.Linear(self._project_out_dim, self._project_out_dim // 8),
                 nn.GELU(),
-                nn.Linear(self.output_dim // 8, self.output_dim),
+                nn.Linear(self._project_out_dim // 8, self._project_out_dim),
             )
 
     def encode_perturbation(self, pert: torch.Tensor) -> torch.Tensor:
@@ -398,6 +545,27 @@ class StateTransitionPerturbationModel(PerturbationModel):
         combined_input = pert_embedding + control_cells  # Shape: [B, S, hidden_dim]
         seq_input = combined_input  # Shape: [B, S, hidden_dim]
 
+        logd_norm: Optional[torch.Tensor] = None
+        if self.use_dosage_encoder:
+            dosage_tensor = self._prepare_dosage_tensor(batch, seq_input.device, pert.shape[:2])
+            if dosage_tensor is not None:
+                if self.use_hill_prior:
+                    logd = torch.log10(dosage_tensor.clamp_min(1e-9))  # [B,S,1]
+                    if self.training:
+                        with torch.no_grad():
+                            bmean = logd.mean()
+                            bstd = logd.std(unbiased=False).clamp_min(1e-6)
+                            self.dose_mean = (1 - self.dose_momentum) * self.dose_mean + self.dose_momentum * bmean
+                            self.dose_std = (1 - self.dose_momentum) * self.dose_std + self.dose_momentum * bstd
+                    logd_norm = (logd - self.dose_mean) / (self.dose_std + 1e-6)
+                    film_params = self.dose_film(logd_norm)
+                    gamma, beta = film_params.chunk(2, dim=-1)
+                    gamma = F.softplus(gamma)
+                    seq_input = (1 + self.dose_strength * (gamma - 1)) * seq_input + self.dose_strength * beta
+                elif self.dosage_encoder is not None:
+                    dosage_features = self.dosage_encoder(torch.log1p(dosage_tensor))
+                    seq_input = seq_input + dosage_features
+
         if self.batch_encoder is not None:
             # Extract batch indices (assume they are integers or convert from one-hot)
             batch_indices = batch["batch"]
@@ -431,11 +599,11 @@ class StateTransitionPerturbationModel(PerturbationModel):
         if self.hparams.get("mask_attn", False):
             batch_size, seq_length, _ = seq_input.shape
             device = seq_input.device
-            self.transformer_backbone._attn_implementation = "eager"   # pyright: ignore[reportAttributeAccessIssue, reportArgumentType]
+            self.transformer_backbone._attn_implementation = "eager"  # pyright: ignore[reportAttributeAccessIssue, reportArgumentType]
 
             # create a [1,1,S,S] mask (now S+1 if confidence token is used)
             base = torch.eye(seq_length, device=device, dtype=torch.bool).view(1, 1, seq_length, seq_length)
-            
+
             # Get number of attention heads from model config
             num_heads = self.transformer_backbone.config.num_attention_heads
 
@@ -471,6 +639,12 @@ class StateTransitionPerturbationModel(PerturbationModel):
             res_pred = transformer_output
             self._batch_token_cache = None
 
+        # Apply a monotone, saturating gate on the residual if enabled
+        if self.use_hill_prior and logd_norm is not None:
+            res_pred = res_pred * self.hill_gate(logd_norm)            # [B,S,H]×[B,S,H]
+        # Cache token features for auxiliary batch prediction loss (B, S, H)
+        self._token_features = res_pred
+
         # add to basal if predicting residual
         if self.predict_residual and self.output_space == "all":
             # Project control_cells to hidden_dim space to match res_pred
@@ -485,17 +659,281 @@ class StateTransitionPerturbationModel(PerturbationModel):
 
         # apply relu if specified and we output to HVG space
         is_gene_space = self.hparams["embed_key"] == "X_hvg" or self.hparams["embed_key"] is None
-        # logger.info(f"DEBUG: is_gene_space: {is_gene_space}")
-        # logger.info(f"DEBUG: self.gene_decoder: {self.gene_decoder}")
         if is_gene_space or self.gene_decoder is None:
             out_pred = self.relu(out_pred)
 
-        output = out_pred.reshape(-1, self.output_dim)
+        final_dim = out_pred.size(-1)
+        output = out_pred.reshape(-1, final_dim)
 
         if confidence_pred is not None:
             return output, confidence_pred
         else:
             return output
+
+    def _prepare_dosage_tensor(
+        self, batch: Dict[str, torch.Tensor], device: torch.device, shape: Tuple[int, int]
+    ) -> Optional[torch.Tensor]:
+        """Return dosage tensor shaped for broadcasting or None if unavailable."""
+
+        if not self.use_dosage_encoder:
+            return None
+
+        dosage_values = batch.get("pert_dosage")
+
+        if dosage_values is not None:
+            if torch.is_tensor(dosage_values):
+                dosage_tensor = dosage_values.to(device=device, dtype=torch.float32)
+            else:
+                dosage_tensor = torch.as_tensor(dosage_values, device=device, dtype=torch.float32)
+        else:
+            pert_names = batch.get("pert_name")
+            if pert_names is None:
+                if not self._warned_missing_dosage:
+                    logger.warning(
+                        "Dosage encoder enabled but no dosage information found in batch; skipping dosage term."
+                    )
+                    self._warned_missing_dosage = True
+                return None
+
+            if isinstance(pert_names, torch.Tensor):
+                pert_names = pert_names.tolist()
+            if not isinstance(pert_names, (list, tuple)):
+                pert_names = [pert_names]
+
+            dosage_list = [self._parse_dosage_from_name(name) for name in pert_names]
+            dosage_tensor = torch.tensor(dosage_list, device=device, dtype=torch.float32)
+
+            if not self._warned_missing_dosage:
+                logger.warning(
+                    "Falling back to parsing dosage from perturbation names; consider providing 'pert_dosage'."
+                )
+                self._warned_missing_dosage = True
+
+        dosage_tensor = dosage_tensor.flatten()
+        expected_elems = shape[0] * shape[1]
+
+        if dosage_tensor.numel() == expected_elems:
+            return dosage_tensor.reshape(shape[0], shape[1], 1)
+
+        if dosage_tensor.numel() == shape[0] and shape[1] > 0:
+            return dosage_tensor.view(shape[0], 1, 1).expand(shape[0], shape[1], 1)
+
+        if shape[0] == 1 and dosage_tensor.numel() == shape[1]:
+            return dosage_tensor.view(1, shape[1], 1)
+
+        logger.warning(
+            "Dosage tensor has %d elements but expected either %d or %d; skipping dosage term for this batch.",
+            dosage_tensor.numel(),
+            expected_elems,
+            shape[0],
+        )
+        return None
+
+    @staticmethod
+    def _parse_dosage_from_name(name: Optional[str]) -> float:
+        """Extract dosage value from perturbation name string."""
+
+        if not isinstance(name, str):
+            return 0.0
+
+        try:
+            parsed = ast.literal_eval(name)
+        except (ValueError, SyntaxError):
+            return 0.0
+
+        try:
+            if isinstance(parsed, (list, tuple)) and len(parsed) > 0:
+                first_entry = parsed[0]
+                if isinstance(first_entry, (list, tuple)) and len(first_entry) > 1:
+                    return float(first_entry[1])
+        except (TypeError, ValueError):
+            pass
+
+        return 0.0
+
+    @staticmethod
+    def _parse_drug_from_name(name: Optional[str]) -> str:
+        """Best-effort extraction of the base drug identifier from a perturbation name."""
+        if not isinstance(name, str):
+            return "unknown"
+        try:
+            parsed = ast.literal_eval(name)
+            if isinstance(parsed, (list, tuple)) and len(parsed) > 0:
+                first_entry = parsed[0]
+                if isinstance(first_entry, (list, tuple)) and len(first_entry) > 0:
+                    return str(first_entry[0])
+        except (ValueError, SyntaxError):
+            pass
+        # Fallback: strip common separators if present
+        return name.split("@")[0].split("|")[0]
+
+    def _dose_smoothness_loss(self, batch: Dict[str, torch.Tensor], pred: torch.Tensor, padded: bool) -> torch.Tensor:
+        """
+        Encourage a smooth (low curvature) trajectory across log-dose for the same drug within the minibatch.
+        'pred' is [B,S,D] (set of cells per dose). We reduce over S (cells) first.
+       Requires 'pert_dosage' (or parseable names) to be present; otherwise returns 0.
+        """
+        if not self.use_hill_prior or self.dose_smooth_weight <= 0.0:
+            return pred.new_tensor(0.0)
+
+        B, S, D = pred.shape
+        device = pred.device
+
+        # One dose per sentence
+        dose = self._prepare_dosage_tensor(batch, device, (B, S))
+        if dose is None:
+            return pred.new_tensor(0.0)
+        dose_per_sentence = dose[:, 0, 0]  # [B]
+
+        # One drug label per sentence (best effort)
+        groups = None
+        names = batch.get("pert_name", None)
+        if names is not None:
+            if isinstance(names, torch.Tensor):
+                names_list = names.reshape(-1).tolist()
+            else:
+                names_list = list(names)
+            if len(names_list) >= B * S:
+                per_sentence = [names_list[i * S] for i in range(B)]
+            elif len(names_list) >= B:
+                per_sentence = [names_list[i] for i in range(B)]
+            else:
+                per_sentence = None
+            if per_sentence is not None:
+                groups = [self._parse_drug_from_name(n) for n in per_sentence]
+        if groups is None:
+            groups = ["__all__"] * B  # fall back to one pooled group
+
+        # Reduce each sentence to a set-level vector
+        set_pred = pred.mean(dim=1)  # [B, D]
+
+        buckets: Dict[str, list] = {}
+        for i, g in enumerate(groups):
+            buckets.setdefault(g, []).append((dose_per_sentence[i].item(), i))
+
+        losses = []
+        for _, lst in buckets.items():
+            if len(lst) < 3:
+                continue
+            lst.sort(key=lambda x: x[0])         # ascending dose
+            idx = [i for _, i in lst]
+            series = set_pred[idx]               # [Nd, D]
+            second = series[2:] - 2 * series[1:-1] + series[:-2]
+            losses.append((second ** 2).mean())
+
+        if not losses:
+            return pred.new_tensor(0.0)
+        return torch.stack(losses).mean()
+
+    def _compute_distribution_loss(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        """Apply the primary distributional loss, optionally chunking feature dimensions for SamplesLoss."""
+
+        if self.discretize:
+            raise RuntimeError("Distributional loss is not used when discretize is enabled.")
+
+        if isinstance(self.loss_fn, SamplesLoss) and self.mmd_num_chunks > 1:
+            feature_dim = pred.shape[-1]
+            num_chunks = min(self.mmd_num_chunks, feature_dim)
+            if num_chunks > 1 and feature_dim > 0:
+                if self.randomize_mmd_chunks and self.training:
+                    perm = torch.randperm(feature_dim, device=pred.device)
+                    pred = pred.index_select(-1, perm)
+                    target = target.index_select(-1, perm)
+                pred_chunks = torch.chunk(pred, num_chunks, dim=-1)
+                target_chunks = torch.chunk(target, num_chunks, dim=-1)
+                chunk_losses = [self.loss_fn(p_chunk, t_chunk) for p_chunk, t_chunk in zip(pred_chunks, target_chunks)]
+                return torch.stack(chunk_losses, dim=0).nanmean(dim=0)
+
+        return self.loss_fn(pred, target)
+
+    def _reshape_sequence(self, tensor: torch.Tensor, padded: bool, feature_dim: int) -> torch.Tensor:
+        if padded:
+            return tensor.reshape(-1, self.cell_sentence_len, feature_dim)
+        return tensor.reshape(1, -1, feature_dim)
+
+    def _reshape_logits(self, logits: torch.Tensor, padded: bool) -> torch.Tensor:
+        reshaped = self._reshape_sequence(logits, padded, self._project_out_dim)
+        return reshaped.view(reshaped.size(0), reshaped.size(1), self._prediction_dim, self.num_expression_buckets)
+
+    def _get_target_expression(self, batch: Dict[str, torch.Tensor]) -> torch.Tensor:
+        if "pert_cell_counts" in batch and batch["pert_cell_counts"] is not None:
+            return batch["pert_cell_counts"]
+        return batch["pert_cell_emb"]
+
+    def _discretize_expression(self, expression: torch.Tensor) -> torch.Tensor:
+        """
+        Map continuous log-expression values to ordinal buckets per cell.
+        Bucket 0 is reserved for exact zeros; positive values begin at bucket 1.
+        """
+        if self.num_expression_buckets <= 1:
+            return torch.zeros_like(expression, dtype=torch.long)
+
+        flat = expression.detach().reshape(-1, expression.shape[-1])
+        bucket_indices = torch.zeros_like(flat, dtype=torch.long)
+
+        for idx in range(flat.size(0)):
+            row = flat[idx]
+            positive_mask = row > 0
+            if not torch.any(positive_mask):
+                continue
+            positives = row[positive_mask]
+            percentiles = torch.linspace(0, 1, self.num_expression_buckets, device=row.device)
+            thresholds = torch.quantile(positives, percentiles)
+            boundaries = thresholds[1:-1]
+            assignments = torch.bucketize(positives, boundaries)
+            bucket_indices[idx, positive_mask] = assignments + 1
+
+        return bucket_indices.view_as(expression)
+
+    def _emd_per_token(self, logits: torch.Tensor, bucket_targets: torch.Tensor) -> torch.Tensor:
+        """
+        Compute squared Earth Mover's Distance between predicted logits and discrete bucket targets per gene token.
+        """
+        num_classes = logits.size(-1)
+        target_clamped = bucket_targets.clamp(min=0, max=num_classes - 1)
+        target_onehot = F.one_hot(target_clamped, num_classes=num_classes).float()
+        pred_prob = F.softmax(logits, dim=-1)
+        cdf_pred = torch.cumsum(pred_prob, dim=-1)
+        cdf_true = torch.cumsum(target_onehot, dim=-1)
+        cdf_diff_sq = (cdf_pred - cdf_true) ** 2
+        return cdf_diff_sq.mean(dim=-1)
+
+    def _update_bucket_statistics(self, expression: torch.Tensor, bucket_indices: torch.Tensor) -> None:
+        """
+        Update running mean statistics for each (gene, bucket) pair using the current minibatch.
+        """
+        if self.bucket_sum is None or self.bucket_count is None:
+            return
+
+        counts_flat = expression.detach().reshape(-1, expression.shape[-1])
+        buckets_flat = bucket_indices.reshape(-1, bucket_indices.shape[-1])
+
+        for bucket_id in range(self.num_expression_buckets):
+            mask = buckets_flat == bucket_id
+            if not torch.any(mask):
+                continue
+            mask_f = mask.to(counts_flat.dtype)
+            sums = (counts_flat * mask_f).sum(dim=0)
+            counts = mask.sum(dim=0).to(self.bucket_count.dtype)
+            self.bucket_sum[:, bucket_id] += sums
+            self.bucket_count[:, bucket_id] += counts
+
+    def _bucket_means(self) -> torch.Tensor:
+        if self.bucket_sum is None or self.bucket_count is None:
+            raise RuntimeError("Bucket statistics are unavailable when discretize is disabled.")
+        counts = torch.where(self.bucket_count > 0, self.bucket_count, torch.ones_like(self.bucket_count))
+        means = self.bucket_sum / counts
+        if means.size(1) > 0:
+            means[:, 0] = 0.0
+        means = torch.where(self.bucket_count > 0, means, torch.zeros_like(means))
+        return means
+
+    def _bucket_values_from_indices(self, bucket_indices: torch.Tensor) -> torch.Tensor:
+        means = self._bucket_means().to(bucket_indices.device)
+        expanded = means.unsqueeze(0).unsqueeze(0)
+        gather_idx = bucket_indices.unsqueeze(-1)
+        values = torch.take_along_dim(expanded, gather_idx, dim=-1).squeeze(-1)
+        return values
 
     def training_step(self, batch: Dict[str, torch.Tensor], batch_idx: int, padded=True) -> torch.Tensor:
         """Training step logic for both main model and decoder."""
@@ -506,28 +944,66 @@ class StateTransitionPerturbationModel(PerturbationModel):
         else:
             pred = self.forward(batch, padded=padded)
 
-        target = batch["pert_cell_emb"]
-
-        if padded:
-            pred = pred.reshape(-1, self.cell_sentence_len, self.output_dim)
-            target = target.reshape(-1, self.cell_sentence_len, self.output_dim)
-        else:
-            pred = pred.reshape(1, -1, self.output_dim)
-            target = target.reshape(1, -1, self.output_dim)
-
-        main_loss = self.loss_fn(pred, target).nanmean()
-        self.log("train_loss", main_loss)
-
-        # Log individual loss components if using combined loss
-        if hasattr(self.loss_fn, "sinkhorn_loss") and hasattr(self.loss_fn, "energy_loss"):
-            sinkhorn_component = self.loss_fn.sinkhorn_loss(pred, target).nanmean()
-            energy_component = self.loss_fn.energy_loss(pred, target).nanmean()
-            self.log("train/sinkhorn_loss", sinkhorn_component)
-            self.log("train/energy_loss", energy_component)
-
-        # Process decoder if available
         decoder_loss = None
-        total_loss = main_loss
+
+        if self.discretize:
+            logits = self._reshape_logits(pred, padded)
+            target_expression = self._get_target_expression(batch)
+            target_expression = self._reshape_sequence(target_expression, padded, self._prediction_dim)
+            with torch.no_grad():
+                bucket_targets = self._discretize_expression(target_expression)
+                self._update_bucket_statistics(target_expression, bucket_targets)
+            per_token_losses = self._emd_per_token(logits, bucket_targets)
+            per_set_main_losses = per_token_losses.view(per_token_losses.size(0), -1).mean(dim=1)
+            main_loss = per_set_main_losses.mean()
+            self.log("train_loss", main_loss)
+            total_loss = main_loss
+        else:
+            target = batch["pert_cell_emb"]
+            pred = self._reshape_sequence(pred, padded, self.output_dim)
+            target = self._reshape_sequence(target, padded, self.output_dim)
+
+            per_set_main_losses = self._compute_distribution_loss(pred, target)
+            main_loss = torch.nanmean(per_set_main_losses)
+            self.log("train_loss", main_loss)
+
+            # Log individual loss components if using combined loss
+            if hasattr(self.loss_fn, "sinkhorn_loss") and hasattr(self.loss_fn, "energy_loss"):
+                sinkhorn_component = self.loss_fn.sinkhorn_loss(pred, target).nanmean()
+                energy_component = self.loss_fn.energy_loss(pred, target).nanmean()
+                self.log("train/sinkhorn_loss", sinkhorn_component)
+                self.log("train/energy_loss", energy_component)
+
+            total_loss = main_loss
+
+        # Process decoder if available (only when not discretizing)
+        decoder_loss = None
+        if not self.discretize and self.gene_decoder is not None and "pert_cell_counts" in batch:
+            gene_targets = batch["pert_cell_counts"]
+            if self.detach_decoder:
+                if np.random.rand() < 0.1:
+                    latent_preds = target.reshape_as(pred).detach()
+                else:
+                    latent_preds = pred.detach()
+            else:
+                latent_preds = pred
+
+            if isinstance(self.gene_decoder, NBDecoder):
+                mu, theta = self.gene_decoder(latent_preds)
+                gene_targets = batch["pert_cell_counts"].reshape_as(mu)
+                decoder_loss = nb_nll(gene_targets, mu, theta)
+            else:
+                pert_cell_counts_preds = self.gene_decoder(latent_preds)
+                if padded:
+                    gene_targets = gene_targets.reshape(-1, self.cell_sentence_len, self.gene_decoder.gene_dim())
+                else:
+                    gene_targets = gene_targets.reshape(1, -1, self.gene_decoder.gene_dim())
+
+                decoder_per_set = self._compute_distribution_loss(pert_cell_counts_preds, gene_targets)
+                decoder_loss = decoder_per_set.mean()
+
+            self.log("decoder_loss", decoder_loss)
+            total_loss = total_loss + self.decoder_loss_weight * decoder_loss
 
         if self.use_batch_token and self.batch_classifier is not None and self._batch_token_cache is not None:
             logits = self.batch_classifier(self._batch_token_cache)  # [B, 1, C]
@@ -579,60 +1055,22 @@ class StateTransitionPerturbationModel(PerturbationModel):
             self.log("train/batch_token_loss", ce_loss)
             total_loss = total_loss + self.batch_token_weight * ce_loss
 
-        if self.gene_decoder is not None and "pert_cell_counts" in batch:
-            gene_targets = batch["pert_cell_counts"]
-            # Train decoder to map latent predictions to gene space
-
-            if self.detach_decoder:
-                # with some random change, use the true targets
-                if np.random.rand() < 0.1:
-                    latent_preds = target.reshape_as(pred).detach()
-                else:
-                    latent_preds = pred.detach()
-            else:
-                latent_preds = pred
-
-            if isinstance(self.gene_decoder, NBDecoder):
-                mu, theta = self.gene_decoder(latent_preds)
-                gene_targets = batch["pert_cell_counts"].reshape_as(mu)
-                decoder_loss = nb_nll(gene_targets, mu, theta)
-            else:
-                pert_cell_counts_preds = self.gene_decoder(latent_preds)
-                if padded:
-                    gene_targets = gene_targets.reshape(-1, self.cell_sentence_len, self.gene_decoder.gene_dim())
-                else:
-                    gene_targets = gene_targets.reshape(1, -1, self.gene_decoder.gene_dim())
-
-                decoder_loss = self.loss_fn(pert_cell_counts_preds, gene_targets).mean()
-
-            # Log decoder loss
-            self.log("decoder_loss", decoder_loss)
-
-            total_loss = total_loss + self.decoder_loss_weight * decoder_loss
-
         if confidence_pred is not None:
-            # Detach main loss to prevent gradients flowing through it
-            loss_target = total_loss.detach().clone().unsqueeze(0) * 10
+            confidence_pred_vals = confidence_pred
+            if confidence_pred_vals.dim() > 1:
+                confidence_pred_vals = confidence_pred_vals.squeeze(-1)
+            confidence_targets = per_set_main_losses.detach()
+            if self.confidence_target_scale is not None:
+                confidence_targets = confidence_targets * self.confidence_target_scale
+            confidence_targets = confidence_targets.to(confidence_pred_vals.device)
 
-            # Ensure proper shapes for confidence loss computation
-            if confidence_pred.dim() == 2:  # [B, 1]
-                loss_target = loss_target.unsqueeze(0).expand(confidence_pred.size(0), 1)
-            else:  # confidence_pred is [B,]
-                loss_target = loss_target.unsqueeze(0).expand(confidence_pred.size(0))
-
-            # Compute confidence loss
-            confidence_loss = self.confidence_loss_fn(confidence_pred.squeeze(), loss_target.squeeze())
+            confidence_loss = self.confidence_weight * self.confidence_loss_fn(confidence_pred_vals, confidence_targets)
             self.log("train/confidence_loss", confidence_loss)
-            self.log("train/actual_loss", loss_target.mean())
+            self.log("train/actual_loss", confidence_targets.mean())
 
-            # Add to total loss with weighting
-            confidence_weight = 0.1  # You can make this configurable
-            total_loss = total_loss + confidence_weight * confidence_loss
-
-            # Add to total loss
             total_loss = total_loss + confidence_loss
 
-        if self.regularization > 0.0:
+        if self.regularization > 0.0 and not self.discretize:
             ctrl_cell_emb = batch["ctrl_cell_emb"].reshape_as(pred)
             delta = pred - ctrl_cell_emb
 
@@ -645,6 +1083,12 @@ class StateTransitionPerturbationModel(PerturbationModel):
             # Add regularization to total loss
             total_loss = total_loss + self.regularization * l1_loss
 
+        if self.use_hill_prior and self.dose_smooth_weight > 0.0 and not self.discretize:
+            with torch.no_grad() if not self.training else torch.enable_grad():
+                smooth_loss = self._dose_smoothness_loss(batch, pred, padded=padded)
+            self.log("train/dose_smooth_loss", smooth_loss)
+            total_loss = total_loss + self.dose_smooth_weight * smooth_loss
+
         return total_loss
 
     def validation_step(self, batch: Dict[str, torch.Tensor], batch_idx: int) -> None:
@@ -654,57 +1098,70 @@ class StateTransitionPerturbationModel(PerturbationModel):
         else:
             pred, confidence_pred = self.forward(batch)
 
-        pred = pred.reshape(-1, self.cell_sentence_len, self.output_dim)
-        target = batch["pert_cell_emb"]
-        target = target.reshape(-1, self.cell_sentence_len, self.output_dim)
+        if self.discretize:
+            logits = self._reshape_logits(pred, padded=True)
+            target_expression = self._get_target_expression(batch)
+            target_expression = self._reshape_sequence(target_expression, padded=True, feature_dim=self._prediction_dim)
+            with torch.no_grad():
+                bucket_targets = self._discretize_expression(target_expression)
+            per_token_losses = self._emd_per_token(logits, bucket_targets)
+            per_set_main_losses = per_token_losses.view(per_token_losses.size(0), -1).mean(dim=1)
+            loss = per_set_main_losses.mean()
+            self.log("val_loss", loss)
+        else:
+            pred = self._reshape_sequence(pred, padded=True, feature_dim=self.output_dim)
+            target = batch["pert_cell_emb"]
+            target = self._reshape_sequence(target, padded=True, feature_dim=self.output_dim)
 
-        loss = self.loss_fn(pred, target).mean()
-        self.log("val_loss", loss)
+            per_set_main_losses = self._compute_distribution_loss(pred, target)
+            loss = torch.nanmean(per_set_main_losses)
+            self.log("val_loss", loss)
 
-        # Log individual loss components if using combined loss
-        if hasattr(self.loss_fn, "sinkhorn_loss") and hasattr(self.loss_fn, "energy_loss"):
-            sinkhorn_component = self.loss_fn.sinkhorn_loss(pred, target).mean()
-            energy_component = self.loss_fn.energy_loss(pred, target).mean()
-            self.log("val/sinkhorn_loss", sinkhorn_component)
-            self.log("val/energy_loss", energy_component)
+            # Log individual loss components if using combined loss
+            if hasattr(self.loss_fn, "sinkhorn_loss") and hasattr(self.loss_fn, "energy_loss"):
+                sinkhorn_component = self.loss_fn.sinkhorn_loss(pred, target).mean()
+                energy_component = self.loss_fn.energy_loss(pred, target).mean()
+                self.log("val/sinkhorn_loss", sinkhorn_component)
+                self.log("val/energy_loss", energy_component)
 
-        if self.gene_decoder is not None and "pert_cell_counts" in batch:
-            gene_targets = batch["pert_cell_counts"]
+            if self.gene_decoder is not None and "pert_cell_counts" in batch:
+                gene_targets = batch["pert_cell_counts"]
 
-            # Get model predictions from validation step
-            latent_preds = pred
+                latent_preds = pred
 
-            # Train decoder to map latent predictions to gene space
-            if isinstance(self.gene_decoder, NBDecoder):
-                mu, theta = self.gene_decoder(latent_preds)
-                gene_targets = batch["pert_cell_counts"].reshape_as(mu)
-                decoder_loss = nb_nll(gene_targets, mu, theta)
-            else:
-                # Get decoder predictions
-                pert_cell_counts_preds = self.gene_decoder(latent_preds).reshape(
-                    -1, self.cell_sentence_len, self.gene_decoder.gene_dim()
-                )
-                gene_targets = gene_targets.reshape(-1, self.cell_sentence_len, self.gene_decoder.gene_dim())
-                decoder_loss = self.loss_fn(pert_cell_counts_preds, gene_targets).mean()
+                if isinstance(self.gene_decoder, NBDecoder):
+                    mu, theta = self.gene_decoder(latent_preds)
+                    gene_targets = batch["pert_cell_counts"].reshape_as(mu)
+                    decoder_loss = nb_nll(gene_targets, mu, theta)
+                else:
+                    pert_cell_counts_preds = self.gene_decoder(latent_preds).reshape(
+                        -1, self.cell_sentence_len, self.gene_decoder.gene_dim()
+                    )
+                    gene_targets = gene_targets.reshape(-1, self.cell_sentence_len, self.gene_decoder.gene_dim())
+                    decoder_per_set = self._compute_distribution_loss(pert_cell_counts_preds, gene_targets)
+                    decoder_loss = decoder_per_set.mean()
 
-            # Log the validation metric
-            self.log("val/decoder_loss", decoder_loss)
-            loss = loss + self.decoder_loss_weight * decoder_loss
+                self.log("val/decoder_loss", decoder_loss)
+                loss = loss + self.decoder_loss_weight * decoder_loss
 
         if confidence_pred is not None:
-            # Detach main loss to prevent gradients flowing through it
-            loss_target = loss.detach().clone() * 10
+            confidence_pred_vals = confidence_pred
+            if confidence_pred_vals.dim() > 1:
+                confidence_pred_vals = confidence_pred_vals.squeeze(-1)
+            confidence_targets = per_set_main_losses.detach()
+            if self.confidence_target_scale is not None:
+                confidence_targets = confidence_targets * self.confidence_target_scale
+            confidence_targets = confidence_targets.to(confidence_pred_vals.device)
 
-            # Ensure proper shapes for confidence loss computation
-            if confidence_pred.dim() == 2:  # [B, 1]
-                loss_target = loss_target.unsqueeze(0).expand(confidence_pred.size(0), 1)
-            else:  # confidence_pred is [B,]
-                loss_target = loss_target.unsqueeze(0).expand(confidence_pred.size(0))
-
-            # Compute confidence loss
-            confidence_loss = self.confidence_loss_fn(confidence_pred.squeeze(), loss_target.squeeze())
+            confidence_loss = self.confidence_weight * self.confidence_loss_fn(confidence_pred_vals, confidence_targets)
             self.log("val/confidence_loss", confidence_loss)
-            self.log("val/actual_loss", loss_target.mean())
+            self.log("val/actual_loss", confidence_targets.mean())
+
+        # Validation analogue of curvature penalty
+        if self.use_hill_prior and self.dose_smooth_weight > 0.0:
+            smooth_loss = self._dose_smoothness_loss(batch, pred, padded=True)
+            self.log("val/dose_smooth_loss", smooth_loss)
+            loss = loss + self.dose_smooth_weight * smooth_loss
 
         return {"loss": loss, "predictions": pred}
 
@@ -714,24 +1171,34 @@ class StateTransitionPerturbationModel(PerturbationModel):
         else:
             pred, confidence_pred = self.forward(batch, padded=False)
 
-        target = batch["pert_cell_emb"]
-        pred = pred.reshape(1, -1, self.output_dim)
-        target = target.reshape(1, -1, self.output_dim)
-        loss = self.loss_fn(pred, target).mean()
-        self.log("test_loss", loss)
+        if self.discretize:
+            logits = self._reshape_logits(pred, padded=False)
+            target_expression = self._get_target_expression(batch)
+            target_expression = self._reshape_sequence(target_expression, padded=False, feature_dim=self._prediction_dim)
+            with torch.no_grad():
+                bucket_targets = self._discretize_expression(target_expression)
+            per_token_losses = self._emd_per_token(logits, bucket_targets)
+            per_set_main_losses = per_token_losses.view(per_token_losses.size(0), -1).mean(dim=1)
+            loss = per_set_main_losses.mean()
+            self.log("test_loss", loss)
+        else:
+            target = batch["pert_cell_emb"]
+            pred = self._reshape_sequence(pred, padded=False, feature_dim=self.output_dim)
+            target = self._reshape_sequence(target, padded=False, feature_dim=self.output_dim)
+            per_set_main_losses = self._compute_distribution_loss(pred, target)
+            loss = torch.nanmean(per_set_main_losses)
+            self.log("test_loss", loss)
 
         if confidence_pred is not None:
-            # Detach main loss to prevent gradients flowing through it
-            loss_target = loss.detach().clone() * 10.0
+            confidence_pred_vals = confidence_pred
+            if confidence_pred_vals.dim() > 1:
+                confidence_pred_vals = confidence_pred_vals.squeeze(-1)
+            confidence_targets = per_set_main_losses.detach()
+            if self.confidence_target_scale is not None:
+                confidence_targets = confidence_targets * self.confidence_target_scale
+            confidence_targets = confidence_targets.to(confidence_pred_vals.device)
 
-            # Ensure proper shapes for confidence loss computation
-            if confidence_pred.dim() == 2:  # [B, 1]
-                loss_target = loss_target.unsqueeze(0).expand(confidence_pred.size(0), 1)
-            else:  # confidence_pred is [B,]
-                loss_target = loss_target.unsqueeze(0).expand(confidence_pred.size(0))
-
-            # Compute confidence loss
-            confidence_loss = self.confidence_loss_fn(confidence_pred.squeeze(), loss_target.squeeze())
+            confidence_loss = self.confidence_weight * self.confidence_loss_fn(confidence_pred_vals, confidence_targets)
             self.log("test/confidence_loss", confidence_loss)
 
     def predict_step(self, batch, batch_idx, padded=True, **kwargs):
@@ -746,7 +1213,6 @@ class StateTransitionPerturbationModel(PerturbationModel):
             latent_output, confidence_pred = self.forward(batch, padded=padded)
 
         output_dict = {
-            "preds": latent_output,
             "pert_cell_emb": batch.get("pert_cell_emb", None),
             "pert_cell_counts": batch.get("pert_cell_counts", None),
             "pert_name": batch.get("pert_name", None),
@@ -761,13 +1227,31 @@ class StateTransitionPerturbationModel(PerturbationModel):
         if confidence_pred is not None:
             output_dict["confidence_pred"] = confidence_pred
 
-        if self.gene_decoder is not None:
-            if isinstance(self.gene_decoder, NBDecoder):
-                mu, _ = self.gene_decoder(latent_output)
-                pert_cell_counts_preds = mu
-            else:
-                pert_cell_counts_preds = self.gene_decoder(latent_output)
+        if self.discretize:
+            logits = self._reshape_logits(latent_output, padded=padded)
+            bucket_preds = torch.argmax(logits, dim=-1)
+            counts_pred = self._bucket_values_from_indices(bucket_preds)
 
-            output_dict["pert_cell_counts_preds"] = pert_cell_counts_preds
+            if padded:
+                batch_dim, seq_len = counts_pred.shape[0], counts_pred.shape[1]
+            else:
+                batch_dim, seq_len = counts_pred.shape[0], counts_pred.shape[1]
+
+            flattened_counts = counts_pred.reshape(batch_dim * seq_len, self._prediction_dim)
+            output_dict["preds"] = flattened_counts
+            output_dict["pert_cell_counts_preds"] = flattened_counts
+            output_dict["bucket_logits"] = logits.reshape(batch_dim * seq_len, self._project_out_dim)
+            output_dict["bucket_indices"] = bucket_preds.reshape(batch_dim * seq_len, self._prediction_dim)
+        else:
+            output_dict["preds"] = latent_output
+
+            if self.gene_decoder is not None:
+                if isinstance(self.gene_decoder, NBDecoder):
+                    mu, _ = self.gene_decoder(latent_output)
+                    pert_cell_counts_preds = mu
+                else:
+                    pert_cell_counts_preds = self.gene_decoder(latent_output)
+
+                output_dict["pert_cell_counts_preds"] = pert_cell_counts_preds
 
         return output_dict
